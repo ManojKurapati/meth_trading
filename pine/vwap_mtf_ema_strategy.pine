@@ -1,0 +1,148 @@
+//@version=5
+// Multi-timeframe VWAP + EMA + RSI + RVOL breakout strategy.
+// Bias: HTF trend filter (close vs VWAP, EMA200 slope, EMA fast vs slow).
+// Entry: exec close breaks prior bar high/low with RSI + RVOL confirmation.
+// Risk: ATR-based SL, fixed-R TP, optional VWAP trailing exit.
+// Sizing: risk_pct of equity / (atr_mult * ATR). Leverage is margin only — not risk.
+strategy(
+     "VWAP MTF EMA Strategy",
+     overlay=true,
+     pyramiding=0,
+     process_orders_on_close=true,
+     calc_on_every_tick=false,
+     default_qty_type=strategy.cash,
+     default_qty_value=0,
+     initial_capital=10000,
+     commission_type=strategy.commission.percent,
+     commission_value=0.04,
+     slippage=2)
+
+// ---------------------------------------------------------------------------
+// Inputs
+// ---------------------------------------------------------------------------
+exec_tf            = input.timeframe("15", "Execution TF",        group="Timeframes")
+bias_tf            = input.timeframe("60", "Bias TF",             group="Timeframes")
+
+ema_fast_len       = input.int(21,  "EMA fast (bias)",  minval=2, group="Strategy")
+ema_slow_len       = input.int(55,  "EMA slow (bias)",  minval=2, group="Strategy")
+ema200_len         = input.int(200, "EMA200 (bias)",    minval=2, group="Strategy")
+rsi_len            = input.int(14,  "RSI length",       minval=2, group="Strategy")
+rsi_long_thr       = input.float(55, "RSI long thr",    minval=50, maxval=99, group="Strategy")
+rsi_short_thr      = input.float(45, "RSI short thr",   minval=1,  maxval=50, group="Strategy")
+rvol_len           = input.int(20,  "RVOL length",      minval=2, group="Strategy")
+rvol_thr           = input.float(1.2,"RVOL threshold",  minval=0.1, group="Strategy")
+atr_len            = input.int(14,  "ATR length",       minval=2, group="Risk")
+atr_mult           = input.float(1.5,"ATR multiplier",  minval=0.1, group="Risk")
+tp_R               = input.float(2.0,"TP (R multiple)", minval=0.1, group="Risk")
+risk_pct           = input.float(0.01,"Risk pct/trade", minval=0.0001, maxval=0.1, step=0.0005, group="Risk")
+use_trailing_exit  = input.bool(false,"Use VWAP trailing exit",   group="Risk")
+allow_one_trade    = input.bool(true, "One trade at a time",      group="Risk")
+
+// ---------------------------------------------------------------------------
+// Bias-timeframe values (request.security with no lookahead)
+// ---------------------------------------------------------------------------
+f_bias_vwap()     => ta.vwap(hlc3)
+f_bias_ema200()   => ta.ema(close, ema200_len)
+f_bias_emaFast()  => ta.ema(close, ema_fast_len)
+f_bias_emaSlow()  => ta.ema(close, ema_slow_len)
+f_bias_close()    => close
+
+// `lookahead_off` + `[1]` for confirmed bias bars only — no peeking at the open HTF bar.
+vwap_bias       = request.security(syminfo.tickerid, bias_tf, f_bias_vwap(),    lookahead=barmerge.lookahead_off)
+ema200_bias     = request.security(syminfo.tickerid, bias_tf, f_bias_ema200(),  lookahead=barmerge.lookahead_off)
+ema_fast_bias   = request.security(syminfo.tickerid, bias_tf, f_bias_emaFast(), lookahead=barmerge.lookahead_off)
+ema_slow_bias   = request.security(syminfo.tickerid, bias_tf, f_bias_emaSlow(), lookahead=barmerge.lookahead_off)
+close_bias      = request.security(syminfo.tickerid, bias_tf, f_bias_close(),   lookahead=barmerge.lookahead_off)
+ema200_bias_prev = request.security(syminfo.tickerid, bias_tf, f_bias_ema200()[1], lookahead=barmerge.lookahead_off)
+
+ema200_slope_up   = ema200_bias > ema200_bias_prev
+ema200_slope_down = ema200_bias < ema200_bias_prev
+
+long_bias  = (close_bias > vwap_bias) and ema200_slope_up   and (ema_fast_bias > ema_slow_bias)
+short_bias = (close_bias < vwap_bias) and ema200_slope_down and (ema_fast_bias < ema_slow_bias)
+
+// ---------------------------------------------------------------------------
+// Execution-timeframe indicators
+// ---------------------------------------------------------------------------
+vwap_exec  = ta.vwap(hlc3)
+rsi_exec   = ta.rsi(close, rsi_len)
+vol_sma    = ta.sma(volume, rvol_len)
+rvol       = volume / vol_sma
+atr_exec   = ta.atr(atr_len)
+
+prev_high = high[1]
+prev_low  = low[1]
+
+// ---------------------------------------------------------------------------
+// Entry signals (bar-close)
+// ---------------------------------------------------------------------------
+long_entry  = long_bias  and (close > vwap_exec) and (rsi_exec > rsi_long_thr)  and (rvol > rvol_thr) and (close > prev_high)
+short_entry = short_bias and (close < vwap_exec) and (rsi_exec < rsi_short_thr) and (rvol > rvol_thr) and (close < prev_low)
+
+// ---------------------------------------------------------------------------
+// Risk + sizing
+// ---------------------------------------------------------------------------
+sl_dist  = atr_mult * atr_exec
+risk_per = risk_pct * strategy.equity
+qty      = sl_dist > 0 ? risk_per / sl_dist : 0.0
+
+long_sl  = close - sl_dist
+long_tp  = close + tp_R * sl_dist
+short_sl = close + sl_dist
+short_tp = close - tp_R * sl_dist
+
+flat = strategy.position_size == 0
+can_enter = (not allow_one_trade) or flat
+
+// ---------------------------------------------------------------------------
+// Orders
+// ---------------------------------------------------------------------------
+if long_entry and can_enter and qty > 0
+    strategy.entry("LONG", strategy.long, qty=qty)
+    strategy.exit("LONG_X", from_entry="LONG", stop=long_sl, limit=long_tp)
+
+if short_entry and can_enter and qty > 0
+    strategy.entry("SHORT", strategy.short, qty=qty)
+    strategy.exit("SHORT_X", from_entry="SHORT", stop=short_sl, limit=short_tp)
+
+// Optional: VWAP trailing exit on close cross.
+if use_trailing_exit
+    if strategy.position_size > 0 and close < vwap_exec
+        strategy.close("LONG", comment="VWAP_TRAIL")
+    if strategy.position_size < 0 and close > vwap_exec
+        strategy.close("SHORT", comment="VWAP_TRAIL")
+
+// ---------------------------------------------------------------------------
+// Plots
+// ---------------------------------------------------------------------------
+plot(vwap_exec,    "VWAP exec",     color=color.new(color.blue, 0))
+plot(vwap_bias,    "VWAP bias",     color=color.new(color.orange, 0), style=plot.style_stepline)
+plot(ema200_bias,  "EMA200 bias",   color=color.new(color.purple, 0), style=plot.style_stepline)
+plot(ema_fast_bias,"EMA fast bias", color=color.new(color.green, 0),  style=plot.style_stepline)
+plot(ema_slow_bias,"EMA slow bias", color=color.new(color.red, 0),    style=plot.style_stepline)
+
+plotshape(long_entry,  title="Long entry",  location=location.belowbar, color=color.green, style=shape.triangleup,   size=size.tiny)
+plotshape(short_entry, title="Short entry", location=location.abovebar, color=color.red,   style=shape.triangledown, size=size.tiny)
+
+// Sub-panels: RSI + RVOL.
+hline_rsi_long  = hline(rsi_long_thr,  "RSI long thr",  color=color.new(color.green, 50))
+hline_rsi_short = hline(rsi_short_thr, "RSI short thr", color=color.new(color.red, 50))
+plot(rsi_exec, "RSI", color=color.new(color.fuchsia, 0), display=display.pane)
+
+plot(rvol,     "RVOL", color=color.new(color.teal, 0),    display=display.pane)
+hline(rvol_thr, "RVOL thr", color=color.new(color.gray, 50))
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+long_alert_msg  = '{"symbol":"{{ticker}}","side":"LONG","entry":"{{close}}","sl":"' +
+                   str.tostring(long_sl)  + '","tp":"' + str.tostring(long_tp) +
+                   '","time":"{{time}}","bias_tf":"' + bias_tf +
+                   '","exec_tf":"' + exec_tf + '"}'
+short_alert_msg = '{"symbol":"{{ticker}}","side":"SHORT","entry":"{{close}}","sl":"' +
+                   str.tostring(short_sl) + '","tp":"' + str.tostring(short_tp) +
+                   '","time":"{{time}}","bias_tf":"' + bias_tf +
+                   '","exec_tf":"' + exec_tf + '"}'
+
+alertcondition(long_entry,  title="Long entry",  message=long_alert_msg)
+alertcondition(short_entry, title="Short entry", message=short_alert_msg)

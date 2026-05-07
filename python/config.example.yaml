@@ -1,0 +1,55 @@
+# Algo Crypto Futures Trading System — example config.
+# Copy to config.yaml and fill in API keys (or set BINANCE_API_KEY / BINANCE_API_SECRET env vars).
+
+exchange:
+  name: binance
+  testnet: true
+  api_key: ""
+  api_secret: ""
+  options:
+    defaultType: future
+
+symbols:
+  - BTC/USDT
+  - ETH/USDT
+
+timeframes:
+  exec_tf: 15m
+  bias_tf: 1h
+  lookback_days: 90
+
+risk:
+  initial_equity: 10000
+  risk_pct: 0.01
+  leverage: 5
+  atr_mult: 1.5
+  tp_R: 2.0
+  daily_loss_stop_R: 2.0
+  fee_bps: 4.0          # round-trip taker fee in basis points (4 bps = 0.04%)
+  slippage_bps: 2.0     # per-side slippage assumption in basis points
+
+strategy:
+  ema_fast_len: 21
+  ema_slow_len: 55
+  ema200_len: 200
+  rsi_len: 14
+  rsi_long_thr: 55
+  rsi_short_thr: 45
+  rvol_len: 20
+  rvol_thr: 1.2
+  atr_len: 14
+  use_trailing_exit: false
+  allow_one_trade_at_time: true
+
+live:
+  mode: signals_only            # signals_only | binance_auto
+  min_notional_usdt: 5
+  funding_rate_max_abs: 0.001   # placeholder threshold (0.1% per 8h)
+  poll_offset_seconds: 15       # wait this many seconds after bar close before fetching
+  state_dir: state              # local persistence for daily loss stop / order ids
+  telegram_webhook: null
+  discord_webhook: null
+
+logging:
+  level: INFO
+  file: logs/app.log
